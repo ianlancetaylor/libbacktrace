@@ -126,6 +126,18 @@ static const struct zlib_test tests[] =
     22,
   },
   {
+    /* This stream is 23 bytes long, so it ends three bytes past a
+       4-byte boundary when it starts at one, and its last codes are
+       one and two bits long.  The inflater then needs bytes of the
+       checksum after the last 32-bit word it can read.  */
+    "short codes at end",
+    "ababababababababa",
+    0,
+    ("\x78\x01\x05\xc1\x01\x01\x00\x00\x00\x80\x90\xad"
+     "\xfa\x3f\x22\x24\x49\x92\x0c\x3a\x52\x06\x7a"),
+    23,
+  },
+  {
     "ranges",
     ("\xcc\x11\x00\x00\x00\x00\x00\x00\xd5\x13\x00\x00\x00\x00\x00\x00"
      "\x1c\x14\x00\x00\x00\x00\x00\x00\x72\x14\x00\x00\x00\x00\x00\x00"
