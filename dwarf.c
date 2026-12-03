@@ -3096,7 +3096,9 @@ read_lnct (struct backtrace_state *state, struct dwarf_data *ddata,
       return 0;
     }
 
-  if (dir == NULL)
+  /* An absolute path is complete; don't put the directory in front
+     of it.  */
+  if (dir == NULL || IS_ABSOLUTE_PATH (path))
     *string = path;
   else
     {
