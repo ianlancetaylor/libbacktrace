@@ -1170,8 +1170,24 @@ elf_fetch_bits (const unsigned char **ppin, const unsigned char *pinend,
 
   if (unlikely (pinend - pin < 4))
     {
-      elf_uncompress_failed ();
-      return 0;
+      /* Fewer than four bytes are left, so we can't read a 32-bit
+	 word.  A valid stream can still need those bytes; read them
+	 one at a time.  */
+      while (pin < pinend)
+	{
+	  val |= (uint64_t)*pin << bits;
+	  bits += 8;
+	  ++pin;
+	}
+      if (unlikely (bits < 15))
+	{
+	  elf_uncompress_failed ();
+	  return 0;
+	}
+      *ppin = pin;
+      *pval = val;
+      *pbits = bits;
+      return 1;
     }
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) \
@@ -1989,8 +2005,8 @@ elf_zlib_inflate (const unsigned char *pin, size_t sin, uint16_t *zdebug_table,
 	      pout += len;
 	      pin += len;
 
-	      /* Align PIN.  */
-	      while ((((uintptr_t) pin) & 3) != 0)
+	      /* Align PIN, but don't read past the end of the input.  */
+	      while ((((uintptr_t) pin) & 3) != 0 && pin < pinend)
 		{
 		  val |= (uint64_t)*pin << bits;
 		  bits += 8;
