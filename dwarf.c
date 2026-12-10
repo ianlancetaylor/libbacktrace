@@ -3641,9 +3641,10 @@ read_referenced_name_from_attr (struct dwarf_data *ddata, struct unit *u,
 }
 
 /* Read the name of a function from a DIE referenced by a
-   DW_AT_abstract_origin or DW_AT_specification tag.  OFFSET is within
-   the same compilation unit.  This sets *DECL_LINENO to the function's
-   decl_line attribute if available.  */
+   DW_AT_abstract_origin or DW_AT_specification tag, following such a
+   tag in that DIE in turn.  OFFSET is within the same compilation
+   unit.  This sets *DECL_LINENO to the function's decl_line attribute
+   if available.  */
 
 static const char *
 read_referenced_name (struct dwarf_data *ddata, struct unit *u,
@@ -3733,9 +3734,13 @@ read_referenced_name (struct dwarf_data *ddata, struct unit *u,
 	  }
 	  break;
 
+	case DW_AT_abstract_origin:
 	case DW_AT_specification:
 	  /* Second name preference: override DW_AT_name, don't override
-	     DW_AT_linkage_name.  */
+	     DW_AT_linkage_name.  The referenced DIE can refer to another
+	     one: with -flto GCC emits a concrete instance in the unit it
+	     writes at link time whose abstract origin, in the unit written
+	     at compile time, has an abstract origin itself.  */
 	  {
 	    const char *name;
 
