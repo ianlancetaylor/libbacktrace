@@ -3773,6 +3773,16 @@ add_function_range (struct backtrace_state *state, void *rdata,
   struct function_vector *vec = (struct function_vector *) pvec;
   struct function_addrs *p;
 
+  /* Skip a range that covers no address.  GCC emits one for an inlined
+     function that was optimized away entirely.  Such a range never
+     matches a PC, but when it lies inside the range of another inlined
+     function it is the last range that starts at or before every PC
+     that follows it, and the searches in report_inlined_functions and
+     dwarf_lookup_pc stop there: they only go back to earlier ranges
+     that start at the same address.  */
+  if (lowpc >= highpc)
+    return 1;
+
   if (vec->count > 0)
     {
       p = (struct function_addrs *) vec->vec.base + (vec->count - 1);
