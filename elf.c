@@ -179,7 +179,9 @@ dl_iterate_phdr (int (*callback) (struct dl_phdr_info *,
 #undef SHT_SYMTAB
 #undef SHT_STRTAB
 #undef SHT_DYNSYM
+#undef SHT_SYMTAB_SHNDX
 #undef SHF_COMPRESSED
+#undef SHF_ALLOC
 #undef STT_OBJECT
 #undef STT_FUNC
 #undef NT_GNU_BUILD_ID
@@ -278,7 +280,9 @@ typedef struct {
 #define SHT_SYMTAB 2
 #define SHT_STRTAB 3
 #define SHT_DYNSYM 11
+#define SHT_SYMTAB_SHNDX 0x12
 
+#define SHF_ALLOC 0x2
 #define SHF_COMPRESSED 0x800
 
 #if BACKTRACE_ELF_SIZE == 32
@@ -655,6 +659,71 @@ elf_symbol_search (const void *vkey, const void *ventry)
     return 0;
 }
 
+/* Return non-zero if SYM should be included in the syminfo symbol
+   table: a function or object defined in an allocated section.
+
+   Symbols from non-allocated sections (e.g. LLVM coverage records in
+   __llvm_covfun) have an st_value that is an offset within the
+   section rather than a runtime address, and would shadow real
+   functions in lookups, so they are skipped.  A symbol with
+   st_shndx == SHN_XINDEX carries its real section index in the
+   SHT_SYMTAB_SHNDX table (the SYM_INDEX-th entry); if that table is
+   absent or the entry is invalid, the section cannot be determined
+   and the symbol is skipped as well -- it must not bypass the
+   SHF_ALLOC check.
+
+   The other reserved st_shndx values (SHN_ABS, SHN_COMMON, the rest
+   of the SHN_LORESERVE range) name no section of the file and are
+   dropped too.  The explicit SHN_LORESERVE check below is what keeps
+   them out in files with more than SHN_LORESERVE sections: there a
+   reserved value would otherwise pass the shndx >= shnum bounds check
+   and be mistaken for a real section index.
+
+   Note that SHDRS has no entry for section index zero: elf_add reads
+   the section headers skipping the first (NULL) one, so ELF section N
+   lives at SHDRS[N-1] and the shndx >= shnum check below is what
+   keeps that index in bounds.  For the value read from the
+   SHT_SYMTAB_SHNDX table that check is the only one that applies:
+   such a value is a real section index by definition and may
+   legitimately exceed SHN_LORESERVE in files with many sections.  */
+
+static int
+elf_is_syminfo_symbol (const b_elf_sym *sym, size_t sym_index,
+		       const b_elf_word *shndx_data, size_t shndx_count,
+		       const b_elf_shdr *shdrs, unsigned int shnum)
+{
+  int info = sym->st_info & 0xf;
+  unsigned int shndx;
+
+  if (info != STT_FUNC && info != STT_OBJECT)
+    return 0;
+  if (sym->st_shndx == SHN_UNDEF)
+    return 0;
+  if (sym->st_shndx == SHN_XINDEX)
+    {
+      /* The section index does not fit into st_shndx; the real value
+	 is stored in the SHT_SYMTAB_SHNDX table.  */
+      if (sym_index >= shndx_count)
+	return 0;
+      shndx = shndx_data[sym_index];
+      if (shndx == 0)
+	return 0;
+    }
+  else
+    {
+      /* st_shndx is a 16-bit field; values from SHN_LORESERVE up are
+	 reserved (SHN_ABS, SHN_COMMON, ...) and never name a section,
+	 so they are dropped even if they happen to be below the
+	 section count of a file with extended numbering.  */
+      shndx = sym->st_shndx;
+      if (shndx >= SHN_LORESERVE)
+	return 0;
+    }
+  if (shndx >= shnum)
+    return 0;
+  return (shdrs[shndx - 1].sh_flags & SHF_ALLOC) != 0;
+}
+
 /* Initialize the symbol table info for elf_syminfo.  */
 
 static int
@@ -662,11 +731,14 @@ elf_initialize_syminfo (struct backtrace_state *state,
 			struct libbacktrace_base_address base_address,
 			const unsigned char *symtab_data, size_t symtab_size,
 			const unsigned char *strtab, size_t strtab_size,
+			const b_elf_word *shndx_data, size_t shndx_size,
+			const b_elf_shdr *shdrs, unsigned int shnum,
 			backtrace_error_callback error_callback,
 			void *data, struct elf_syminfo_data *sdata,
 			struct elf_ppc64_opd_data *opd)
 {
   size_t sym_count;
+  size_t shndx_count;
   const b_elf_sym *sym;
   size_t elf_symbol_count;
   size_t elf_symbol_size;
@@ -675,17 +747,15 @@ elf_initialize_syminfo (struct backtrace_state *state,
   unsigned int j;
 
   sym_count = symtab_size / sizeof (b_elf_sym);
+  shndx_count = shndx_size / sizeof (b_elf_word);
 
   /* We only care about function symbols.  Count them.  */
   sym = (const b_elf_sym *) symtab_data;
   elf_symbol_count = 0;
   for (i = 0; i < sym_count; ++i, ++sym)
     {
-      int info;
-
-      info = sym->st_info & 0xf;
-      if ((info == STT_FUNC || info == STT_OBJECT)
-	  && sym->st_shndx != SHN_UNDEF)
+      if (elf_is_syminfo_symbol (sym, i, shndx_data, shndx_count,
+				 shdrs, shnum))
 	++elf_symbol_count;
     }
 
@@ -700,13 +770,19 @@ elf_initialize_syminfo (struct backtrace_state *state,
   j = 0;
   for (i = 0; i < sym_count; ++i, ++sym)
     {
-      int info;
-
-      info = sym->st_info & 0xf;
-      if (info != STT_FUNC && info != STT_OBJECT)
+      if (!elf_is_syminfo_symbol (sym, i, shndx_data, shndx_count,
+				  shdrs, shnum))
 	continue;
-      if (sym->st_shndx == SHN_UNDEF)
-	continue;
+	/* The array was allocated for elf_symbol_count entries computed
+	 by the same predicate above; guard against a mismatch between
+	 the two passes to avoid overflowing the allocation.  */
+      if (j >= elf_symbol_count)
+	{
+	  error_callback (data, "internal error: symbol count mismatch", 0);
+	  backtrace_free (state, elf_symbols, elf_symbol_size, error_callback,
+			  data);
+	  return 0;
+	}
       if (sym->st_name >= strtab_size)
 	{
 	  error_callback (data, "symbol string index out of range", 0);
@@ -6635,6 +6711,10 @@ elf_add (struct backtrace_state *state, const char *filename, int descriptor,
   int symtab_view_valid;
   struct elf_view strtab_view;
   int strtab_view_valid;
+  struct elf_view shndx_view;
+  int shndx_view_valid;
+  const b_elf_word *shndx_data;
+  size_t shndx_size;
   struct elf_view buildid_view;
   int buildid_view_valid;
   const char *buildid_data;
@@ -6676,6 +6756,9 @@ elf_add (struct backtrace_state *state, const char *filename, int descriptor,
   names_view_valid = 0;
   symtab_view_valid = 0;
   strtab_view_valid = 0;
+  shndx_view_valid = 0;
+  shndx_data = NULL;
+  shndx_size = 0;
   buildid_view_valid = 0;
   buildid_data = NULL;
   buildid_size = 0;
@@ -6992,9 +7075,28 @@ elf_add (struct backtrace_state *state, const char *filename, int descriptor,
       const b_elf_shdr *symtab_shdr;
       unsigned int strtab_shndx;
       const b_elf_shdr *strtab_shdr;
+      unsigned int shndx_shndx;
       struct elf_syminfo_data *sdata;
 
       symtab_shdr = &shdrs[symtab_shndx - 1];
+
+      /* Find the SHT_SYMTAB_SHNDX section linked to the symbol table.
+	  It holds the real section indexes of the symbols whose
+	  st_shndx field is SHN_XINDEX.  */
+       shndx_shndx = 0;
+       for (i = 1; i < shnum; ++i)
+	{
+	  const b_elf_shdr *shdr;
+
+	  shdr = &shdrs[i - 1];
+	  if (shdr->sh_type == SHT_SYMTAB_SHNDX
+	      && shdr->sh_link == symtab_shndx)
+	    {
+	      shndx_shndx = i;
+	      break;
+	    }
+	}
+
       strtab_shndx = symtab_shdr->sh_link;
       if (strtab_shndx >= shnum)
 	{
@@ -7016,6 +7118,20 @@ elf_add (struct backtrace_state *state, const char *filename, int descriptor,
 	goto fail;
       strtab_view_valid = 1;
 
+      if (shndx_shndx != 0)
+	{
+	  const b_elf_shdr *shndx_shdr;
+
+	  shndx_shdr = &shdrs[shndx_shndx - 1];
+	  if (!elf_get_view (state, descriptor, memory, memory_size,
+			     shndx_shdr->sh_offset, shndx_shdr->sh_size,
+			     error_callback, data, &shndx_view))
+	     goto fail;
+	  shndx_view_valid = 1;
+	  shndx_data = (const b_elf_word *) shndx_view.view.data;
+	  shndx_size = shndx_shdr->sh_size;
+	}
+
       sdata = ((struct elf_syminfo_data *)
 	       backtrace_alloc (state, sizeof *sdata, error_callback, data));
       if (sdata == NULL)
@@ -7024,6 +7140,8 @@ elf_add (struct backtrace_state *state, const char *filename, int descriptor,
       if (!elf_initialize_syminfo (state, base_address,
 				   symtab_view.view.data, symtab_shdr->sh_size,
 				   strtab_view.view.data, strtab_shdr->sh_size,
+				   shndx_data, shndx_size,
+				   shdrs, shnum,
 				   error_callback, data, sdata, opd))
 	{
 	  backtrace_free (state, sdata, sizeof *sdata, error_callback, data);
@@ -7035,6 +7153,13 @@ elf_add (struct backtrace_state *state, const char *filename, int descriptor,
       elf_release_view (state, &symtab_view, error_callback, data);
       symtab_view_valid = 0;
       strtab_view_valid = 0;
+      if (shndx_view_valid)
+	{
+	  elf_release_view (state, &shndx_view, error_callback, data);
+	  shndx_view_valid = 0;
+	}
+      shndx_data = NULL;
+      shndx_size = 0;
 
       *found_sym = 1;
 
@@ -7406,6 +7531,8 @@ elf_add (struct backtrace_state *state, const char *filename, int descriptor,
     elf_release_view (state, &symtab_view, error_callback, data);
   if (strtab_view_valid)
     elf_release_view (state, &strtab_view, error_callback, data);
+  if (shndx_view_valid)
+    elf_release_view (state, &shndx_view, error_callback, data);
   if (debuglink_view_valid)
     elf_release_view (state, &debuglink_view, error_callback, data);
   if (debugaltlink_view_valid)
